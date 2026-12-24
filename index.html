@@ -1,0 +1,1555 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#111214" />
+<title>三仙归洞 · 宋韵戏法</title>
+<meta name="claude:search" content="三仙归洞：一个宋韵风格的猜碗戏法小游戏。看清朱砂珠藏在哪只瓷碗下，洗碗后点选；猜中升段，猜错降段，带合成音效和古琴配乐。">
+<style>
+  :root {
+    --bg-outer: #0E1012;
+    --gold: #DFC28C;
+    --gold-dim: rgba(223, 194, 140, 0.35);
+    --paper: #F3ECE0;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: radial-gradient(circle at 50% 25%, #1B2123 0%, #0C0E10 75%);
+    overflow: hidden;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", "PingFang SC", "Microsoft YaHei", serif;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    border-radius: 18px;
+    box-shadow:
+      0 28px 80px rgba(0, 0, 0, 0.72),
+      0 0 0 1px rgba(223, 194, 140, 0.14);
+    touch-action: none;
+    cursor: pointer;
+  }
+  #err {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-height: 40vh;
+    overflow: auto;
+    padding: 12px 14px;
+    background: #6B1E1A;
+    color: #F7EFE4;
+    font: 12px/1.55 Consolas, monospace;
+    white-space: pre-wrap;
+    display: none;
+    z-index: 99;
+  }
+  :root { color-scheme: dark; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="err"></div>
+<script>
+  window.addEventListener('error', function (e) {
+    var el = document.getElementById('err');
+    if (!el) return;
+    el.style.display = 'block';
+    el.textContent = '脚本错误：' + (e.message || e.error) + ' @' + (e.filename || '') + ':' + (e.lineno || 0);
+  });
+</script>
+<script>
+(function () {
+  'use strict';
+
+  /* =========================================================
+   * 基础配置与数学工具
+   * ======================================================= */
+  const W = 540;
+  const H = 960;
+  const TAU = Math.PI * 2;
+  const SERIF = '"Noto Serif SC", "Songti SC", "STSong", "Kaiti SC", "KaiTi", serif';
+  const SANS = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const randInt = (n) => Math.floor(Math.random() * n);
+  const easeInOutCubic = (t) =>
+    t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+  const easeOutBack = (t) => {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+
+  function roundRect(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.arcTo(x + w, y, x + w, y + radius, radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.arcTo(x + w, y + h, x + w - radius, y + h, radius);
+    ctx.lineTo(x + radius, y + h);
+    ctx.arcTo(x, y + h, x, y + h - radius, radius);
+    ctx.lineTo(x, y + radius);
+    ctx.arcTo(x, y, x + radius, y, radius);
+    ctx.closePath();
+  }
+
+  function safeGet(key, fallback = 0) {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : Number(v) || 0;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  function safeSet(key, val) {
+    try { localStorage.setItem(key, String(val)); } catch (e) { /* ignore */ }
+  }
+
+  /* Web Audio 合成音效:瓷、木、古琴、磬,无需音频文件 */
+  const PENTA = [196, 220, 261.63, 293.66, 329.63, 392, 440, 523.25, 587.33, 659.25, 784];
+  const Sound = {
+    ctx: null, mode: 0, musicT: 1.2, note: 5,   // 0 乐+效 1 仅音效 2 静音
+    ensure() {
+      if (this.mode === 2) return null;
+      if (!this.ctx) {
+        const A = window.AudioContext || window.webkitAudioContext;
+        if (!A) return null;
+        const ac = this.ctx = new A();
+        const comp = ac.createDynamicsCompressor();
+        comp.connect(ac.destination);
+        this.out = ac.createGain();
+        this.out.connect(comp);
+        // 厅堂混响
+        const rev = ac.createConvolver();
+        const ir = ac.createBuffer(2, ac.sampleRate * 1.6, ac.sampleRate);
+        for (let c = 0; c < 2; c++) {
+          const d = ir.getChannelData(c);
+          for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
+        }
+        rev.buffer = ir;
+        const wet = ac.createGain(); wet.gain.value = 0.22;
+        this.out.connect(rev); rev.connect(wet); wet.connect(comp);
+      }
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+      return this.ctx;
+    },
+    route(node, pan) {
+      const ac = this.ctx;
+      if (pan && ac.createStereoPanner) {
+        const p = ac.createStereoPanner(); p.pan.value = pan;
+        node.connect(p); p.connect(this.out);
+      } else node.connect(this.out);
+    },
+    tone(f, vol, dur, delay = 0, type = 'sine', endF, pan) {
+      const ac = this.ensure(); if (!ac) return;
+      const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f, t);
+      if (endF) o.frequency.exponentialRampToValueAtTime(endF, t + dur * 0.7);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); this.route(g, pan);
+      o.start(t); o.stop(t + dur + 0.02);
+    },
+    noise(vol, dur, f0, f1, delay = 0, q = 1.5, pan0 = 0, pan1 = 0) {
+      const ac = this.ensure(); if (!ac) return;
+      const t = ac.currentTime + delay;
+      const buf = ac.createBuffer(1, Math.ceil(ac.sampleRate * dur), ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      const src = ac.createBufferSource(); src.buffer = buf;
+      const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = q;
+      f.frequency.setValueAtTime(f0, t);
+      f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + dur * 0.2);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f); f.connect(g);
+      if (ac.createStereoPanner) {
+        const p = ac.createStereoPanner();
+        p.pan.setValueAtTime(pan0, t); p.pan.linearRampToValueAtTime(pan1, t + dur);
+        g.connect(p); p.connect(this.out);
+      } else g.connect(this.out);
+      src.start(t);
+    },
+    // Karplus-Strong 拨弦,模拟古琴
+    pluck(f, vol, delay = 0) {
+      const ac = this.ensure(); if (!ac) return;
+      const sr = ac.sampleRate, n = Math.round(sr / f);
+      const buf = ac.createBuffer(1, sr * 2, sr), d = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+      for (let i = 1; i < n; i++) d[i] = (d[i] + d[i - 1]) / 2;
+      for (let i = n; i < d.length; i++) d[i] = (d[i - n] + d[i - n + 1]) * 0.498;
+      for (let i = 0; i < 2000; i++) d[d.length - 1 - i] *= i / 2000;
+      const src = ac.createBufferSource(), g = ac.createGain();
+      src.buffer = buf; g.gain.value = vol;
+      src.connect(g); this.route(g);
+      src.start(ac.currentTime + delay);
+    },
+    porcelain(f, vol, delay) {
+      this.tone(f, vol, 0.35, delay);
+      this.tone(f * 2.32, vol * 0.5, 0.2, delay);
+      this.tone(f * 4.25, vol * 0.25, 0.09, delay);
+    },
+    playLift() { this.noise(0.05, 0.12, 500, 1600); this.porcelain(880, 0.07, 0.02); },
+    playPlace() { this.tone(190, 0.22, 0.14, 0, 'sine', 80); this.noise(0.18, 0.05, 900, 400); this.porcelain(1240, 0.04, 0); },
+    playSlide(dur, pan0 = 0, pan1 = 0) {
+      this.noise(0.11, dur, 750, 380, 0, 2, pan0, pan1);
+      this.porcelain(1500 + Math.random() * 500, 0.018, dur * 0.92);
+    },
+    playHover() { this.porcelain(1760, 0.018); },
+    playWin() {
+      [5, 7, 8, 9, 10].forEach((n, i) => this.pluck(PENTA[n], 0.22, i * 0.085));
+      this.tone(1046.5, 0.08, 1.8, 0.45); this.tone(2093 * 1.19, 0.025, 1.1, 0.45);
+    },
+    playLose() { this.pluck(130.81, 0.4); this.pluck(123.47, 0.3, 0.22); this.tone(420, 0.16, 0.1, 0.5, 'sine', 300); },
+    playStamp() { this.tone(120, 0.35, 0.22, 0, 'sine', 45); this.noise(0.2, 0.08, 600, 200); },
+    tickMusic(dt) {
+      if (this.mode !== 0 || !this.ctx || this.ctx.state !== 'running') return;
+      this.musicT -= dt;
+      if (this.musicT > 0) return;
+      this.note = clamp(this.note + randInt(5) - 2, 0, PENTA.length - 1);
+      this.pluck(PENTA[this.note], 0.09);
+      if (Math.random() < 0.25) this.pluck(PENTA[this.note] / 2, 0.07, 0.04);
+      this.musicT = [0.7, 1.4, 2.1][randInt(3)];
+    }
+  };
+  ['pointerup', 'touchend', 'keydown'].forEach(ev => window.addEventListener(ev, () => { if (Sound.ctx) Sound.ensure(); }));
+  document.addEventListener('visibilitychange', () => {
+    if (!Sound.ctx) return;
+    if (document.hidden) Sound.ctx.suspend(); else Sound.ensure();
+  });
+
+  /* =========================================================
+   * 画布与响应式缩放
+   * ======================================================= */
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let sceneCache = null;
+  let matPattern = null;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const scale = Math.min(document.body.clientWidth / W, document.body.clientHeight / H);
+    canvas.style.width = Math.floor(W * scale) + 'px';
+    canvas.style.height = Math.floor(H * scale) + 'px';
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sceneCache = null;
+  }
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120));
+  resize();
+
+  /* =========================================================
+   * 动态布局（支持 3碗 / 4碗 实时切换）
+   * ======================================================= */
+  let N = 3;
+  let BOWL_R = 76;
+  const BASE_Y = 648;
+  const RAISE_PX = 166;
+  const BALL_R = 21;
+
+  // UI 按钮区域
+  const DEBUG_BTN = { x: 22, y: 892, w: 68, h: 30 };
+  const MODE_BTN = { x: W - 156, y: 36, w: 72, h: 30 };
+  const SOUND_BTN = { x: W - 76, y: 36, w: 54, h: 30 };
+  const START_BTN = { x: W / 2 - 96, y: 500, w: 192, h: 54 };
+
+  let slotX = [];
+  let bowls = [];
+  let slotBowls = [];
+
+  function rebuildLayout(count) {
+    N = count;
+    BOWL_R = N >= 4 ? 61 : 76;
+    slotX = [];
+    const margin = BOWL_R + (N >= 4 ? 14 : 26);
+    const usable = W - margin * 2;
+    for (let i = 0; i < N; i++) {
+      slotX.push(margin + usable * (N === 1 ? 0.5 : i / (N - 1)));
+    }
+    bowls = [];
+    for (let i = 0; i < N; i++) {
+      // 为每只瓷碗生成独特的金缮裂纹种子
+      const cracks = [];
+      const countCracks = 2 + (i % 2);
+      for (let c = 0; c < countCracks; c++) {
+        cracks.push({
+          x1: (Math.random() - 0.5) * BOWL_R * 0.9,
+          y1: -BOWL_R * (0.15 + Math.random() * 0.55),
+          len: BOWL_R * (0.28 + Math.random() * 0.3),
+          ang: (Math.random() - 0.5) * 1.6,
+          zig: (Math.random() - 0.5) * 12
+        });
+      }
+      bowls.push({
+        id: i,
+        x: slotX[i],
+        y: BASE_Y,
+        raise: 0,
+        tilt: 0,          // 移动时的自然微倾斜
+        ballVisible: false,
+        depth: 0,
+        cracks
+      });
+    }
+    slotBowls = bowls.slice();
+  }
+
+  const slotPos = (i) => ({ x: slotX[i], y: BASE_Y });
+
+  /* =========================================================
+   * 游戏状态与动画队列
+   * ======================================================= */
+  const game = {
+    state: 'idle',    // idle | reveal | shuffle | guess | result
+    round: 1,
+    rank: 1,
+    rankNote: '',
+    score: 0,
+    best: safeGet('sanxian_song_best_rank', 0),
+    streak: 0,
+    ballBowl: null,
+    guessedBowl: null,
+    hoverBowl: null,
+    result: null,
+    gain: 0,
+    resultAge: 0,
+    time: 0,
+    hint: '',
+    debug: false,
+    shake: 0,
+    bannerAlpha: 0
+  };
+
+  const rankName = (r) => (r <= 2 ? '入门' : r <= 4 ? '熟手' : r <= 6 ? '行家' : r <= 8 ? '高手' : '归洞');
+  const level = (r) => ({
+    bowls: r >= 7 ? 4 : 3,
+    steps: r <= 8 ? [3, 4, 5, 6, 6, 7, 7, 8][r - 1] : Math.min(8 + Math.floor((r - 8) / 2), 11),
+    dur: r <= 8 ? [0.66, 0.6, 0.54, 0.5, 0.46, 0.42, 0.52, 0.45][r - 1] : Math.max(0.3, 0.42 - (r - 9) * 0.02),
+    fake: r < 3 ? 0 : r === 3 ? 0.18 : r === 4 ? 0.25 : 0.3,
+    vary: r >= 5
+  });
+  const shuffle = { queue: [], move: null, gap: 0 };
+  const tweens = [];
+  const timers = [];
+  const fx = [];
+
+  rebuildLayout(3);
+
+  function tween(obj, key, to, dur, ease, onDone) {
+    for (let i = tweens.length - 1; i >= 0; i--) {
+      if (tweens[i].obj === obj && tweens[i].key === key) tweens.splice(i, 1);
+    }
+    tweens.push({
+      obj, key,
+      from: obj[key],
+      to,
+      dur,
+      t: 0,
+      ease: ease || easeInOutCubic,
+      onDone
+    });
+  }
+
+  function updateTweens(dt) {
+    for (let i = tweens.length - 1; i >= 0; i--) {
+      const tw = tweens[i];
+      tw.t += dt;
+      const k = clamp(tw.t / tw.dur, 0, 1);
+      tw.obj[tw.key] = lerp(tw.from, tw.to, tw.ease(k));
+      if (k >= 1) {
+        tweens.splice(i, 1);
+        if (tw.onDone) tw.onDone();
+      }
+    }
+  }
+
+  function after(sec, fn) {
+    timers.push({ t: sec, fn });
+  }
+
+  function updateTimers(dt) {
+    for (let i = timers.length - 1; i >= 0; i--) timers[i].t -= dt;
+    const due = [];
+    for (let i = timers.length - 1; i >= 0; i--) {
+      if (timers[i].t <= 0) {
+        due.push(timers[i].fn);
+        timers.splice(i, 1);
+      }
+    }
+    for (let i = due.length - 1; i >= 0; i--) due[i]();
+  }
+
+  /* =========================================================
+   * 回合与洗牌逻辑
+   * ======================================================= */
+  function beginRound() {
+    timers.length = 0;
+    tweens.length = 0;
+    fx.length = 0;
+    shuffle.queue.length = 0;
+    shuffle.move = null;
+    shuffle.gap = 0;
+
+    if (level(game.rank).bowls !== N) rebuildLayout(level(game.rank).bowls);
+    slotBowls = bowls.slice();
+    for (let i = 0; i < bowls.length; i++) {
+      const b = bowls[i];
+      b.x = slotX[i];
+      b.y = BASE_Y;
+      b.raise = 0;
+      b.tilt = 0;
+      b.ballVisible = false;
+      b.depth = 0;
+    }
+
+    game.ballBowl = bowls[randInt(bowls.length)];
+    game.guessedBowl = null;
+    game.hoverBowl = null;
+    game.result = null;
+    game.gain = 0;
+    game.resultAge = 0;
+    game.shake = 0;
+    game.state = 'reveal';
+    game.hint = '凝神静观 · 记住朱砂珠所在';
+
+    const bb = game.ballBowl;
+    bb.ballVisible = true;
+    Sound.playLift();
+    tween(bb, 'raise', 1, 0.48, easeOutCubic);
+
+    after(1.32, () => {
+      tween(bb, 'raise', 0, 0.34, easeInOutCubic, () => {
+        bb.ballVisible = false;
+        Sound.playPlace();
+        after(0.2, startShuffle);
+      });
+    });
+  }
+
+  function startShuffle() {
+    game.state = 'shuffle';
+    game.hint = '眼随碗动 · 莫失其踪';
+    buildQueue();
+    shuffle.gap = 0.22;
+    shuffle.total = shuffle.queue.length;
+  }
+
+  function buildQueue() {
+    const lv = level(game.rank);
+    const total = lv.steps;
+    const base = lv.dur;
+    const fakeChance = lv.fake;
+
+    let lastA = -1;
+    for (let k = 0; k < total; k++) {
+      let i = 0;
+      let j = 1;
+      let guard = 0;
+      do {
+        i = randInt(N);
+        j = randInt(N);
+        guard++;
+      } while ((i === j || i === lastA) && guard < 40);
+      if (i === j) j = (i + 1) % N;
+      lastA = j;
+
+      const fake = k > 0 && Math.random() < fakeChance;
+
+      // 变速节奏：慢 / 正常 / 快
+      const roll = Math.random();
+      let dur = base;
+      if (lv.vary && roll < 0.22) dur = base * 1.5;
+      else if (lv.vary && roll < 0.52) dur = base * 0.65;
+      if (fake) dur = Math.max(0.38, dur * 0.95);
+
+      // 多碗齐转：第二回合起随机出现
+      const rotate = k > 1 && N >= 3 && lv.vary && Math.random() < 0.22;
+      if (rotate) {
+        shuffle.queue.push({
+          type: 'rotate',
+          dir: Math.random() < 0.5 ? 1 : -1,
+          dur: Math.max(0.56, dur * 1.15)
+        });
+        continue;
+      }
+      shuffle.queue.push({ i, j, dur, fake });
+    }
+  }
+
+  function nextMove() {
+    if (!shuffle.queue.length) {
+      game.state = 'guess';
+      game.hint = '请轻点瓷碗，揭晓归处';
+      return;
+    }
+    const step = shuffle.queue.shift();
+    if (step.type === 'rotate') startRotate(step.dir, step.dur);
+    else startSwap(step.i, step.j, step);
+  }
+
+  function startSwap(fromSlot, toSlot, opts) {
+    const a = slotBowls[fromSlot];
+    const b = slotBowls[toSlot];
+    if (!a || !b) return;
+    Sound.playSlide(opts.dur, (slotX[fromSlot] / W - 0.5) * 1.4, (slotX[toSlot] / W - 0.5) * 1.4);
+    const pA = slotPos(fromSlot);
+    const pB = slotPos(toSlot);
+    shuffle.move = {
+      a, b,
+      fromA: pA, toA: pB,
+      fromB: pB, toB: pA,
+      dur: opts.dur,
+      fake: !!opts.fake,
+      t: 0,
+      arcA: opts.fake ? 146 : 156,
+      arcB: opts.fake ? 74 : 102,
+      fromSlot, toSlot
+    };
+  }
+
+  function startRotate(dir, dur) {
+    Sound.playSlide(dur, -0.6 * dir, 0.6 * dir);
+    const movers = [];
+    for (let i = 0; i < N; i++) {
+      const bowl = slotBowls[i];
+      const toSlot = (i + dir + N) % N;
+      movers.push({
+        bowl,
+        from: slotPos(i),
+        to: slotPos(toSlot),
+        arc: 94 + (i % 2) * 48,
+        toSlot
+      });
+    }
+    shuffle.move = { type: 'rotate', movers, dur, t: 0 };
+  }
+
+  function movePoint(from, to, arc, s) {
+    const ctrlX = (from.x + to.x) / 2;
+    const ctrlY = Math.min(from.y, to.y) - arc;
+    const mt = 1 - s;
+    return {
+      x: mt * mt * from.x + 2 * mt * s * ctrlX + s * s * to.x,
+      y: mt * mt * from.y + 2 * mt * s * ctrlY + s * s * to.y
+    };
+  }
+
+  function updateMove(dt) {
+    const m = shuffle.move;
+    if (!m) return;
+    m.t += dt;
+    const k = clamp(m.t / m.dur, 0, 1);
+    const e = easeInOutCubic(k);
+
+    if (m.type === 'rotate') {
+      for (let i = 0; i < m.movers.length; i++) {
+        const mv = m.movers[i];
+        const prevX = mv.bowl.x;
+        const p = movePoint(mv.from, mv.to, mv.arc, e);
+        mv.bowl.x = p.x;
+        mv.bowl.y = p.y;
+        mv.bowl.tilt = clamp((p.x - prevX) * 0.008, -0.09, 0.09);
+      }
+      if (k >= 1) {
+        const next = [];
+        for (let i = 0; i < m.movers.length; i++) {
+          const mv = m.movers[i];
+          mv.bowl.x = mv.to.x;
+          mv.bowl.y = mv.to.y;
+          mv.bowl.tilt = 0;
+          next[mv.toSlot] = mv.bowl;
+        }
+        slotBowls = next;
+        shuffle.move = null;
+        shuffle.gap = 0.05 + Math.random() * 0.08;
+      }
+      return;
+    }
+
+    const s = m.fake
+      ? (e < 0.5 ? e * 2 * 0.42 : (1 - (e - 0.5) * 2) * 0.42)
+      : e;
+
+    const prevAx = m.a.x;
+    const prevBx = m.b.x;
+    const pa = movePoint(m.fromA, m.toA, m.arcA, s);
+    const pb = movePoint(m.fromB, m.toB, m.arcB, s);
+    m.a.x = pa.x;
+    m.a.y = pa.y;
+    m.b.x = pb.x;
+    m.b.y = pb.y;
+    m.a.tilt = clamp((pa.x - prevAx) * 0.008, -0.1, 0.1);
+    m.b.tilt = clamp((pb.x - prevBx) * 0.008, -0.1, 0.1);
+
+    if (k >= 1) {
+      if (m.fake) {
+        m.a.x = m.fromA.x; m.a.y = m.fromA.y;
+        m.b.x = m.fromB.x; m.b.y = m.fromB.y;
+      } else {
+        m.a.x = m.toA.x; m.a.y = m.toA.y;
+        m.b.x = m.toB.x; m.b.y = m.toB.y;
+        slotBowls[m.fromSlot] = m.b;
+        slotBowls[m.toSlot] = m.a;
+      }
+      m.a.tilt = 0;
+      m.b.tilt = 0;
+      shuffle.move = null;
+      shuffle.gap = 0.04 + Math.random() * 0.08;
+    }
+  }
+
+  function resolveGuess(bowl) {
+    if (game.state !== 'guess') return;
+    game.guessedBowl = bowl;
+    game.state = 'result';
+    game.resultAge = 0;
+    game.stamped = false;
+    game.hint = '轻触任意处继续下一回合';
+
+    const correct = bowl === game.ballBowl;
+    game.result = correct ? 'win' : 'lose';
+
+    const bb = game.ballBowl;
+    bb.ballVisible = true;
+    Sound.playLift();
+    tween(bb, 'raise', 1, 0.52, easeOutBack);
+    if (bowl !== bb) tween(bowl, 'raise', 1, 0.52, easeOutCubic);
+
+    if (correct) {
+      const gain = 100 + (game.rank - 1) * 15 + Math.min(game.streak, 4) * 25;
+      game.gain = gain;
+      game.score += gain;
+      game.streak += 1;
+      if (game.score > game.best) {
+        game.best = game.score;
+        safeSet('sanxian_song_best_rank', game.best);
+      }
+      Sound.playWin();
+      game.rank += 1;
+      game.rankNote = '升至 ' + rankName(game.rank) + ' ' + game.rank + ' 段';
+      spawnGoldLeafBurst(bb.x, BASE_Y - 68, 30);
+    } else {
+      game.gain = -Math.min(50, game.score);
+      game.score += game.gain;
+      game.streak = 0;
+      game.shake = 9;
+      game.rankNote = game.rank > 1 ? '降至 ' + rankName(game.rank - 1) + ' ' + (game.rank - 1) + ' 段' : '仍在入门 1 段';
+      game.rank = Math.max(1, game.rank - 1);
+      Sound.playLose();
+    }
+
+    after(2.4, advanceRound);
+  }
+
+  function advanceRound() {
+    if (game.state !== 'result') return;
+    game.round += 1;
+    beginRound();
+  }
+
+  /* =========================================================
+   * 金箔 / 花瓣粒子特效
+   * ======================================================= */
+  function spawnGoldLeafBurst(x, y, count) {
+    const colors = ['#F7E6BE', '#DFC28C', '#C49A52', '#E88B7D'];
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * TAU;
+      const speed = 75 + Math.random() * 220;
+      fx.push({
+        x, y,
+        vx: Math.cos(ang) * speed,
+        vy: Math.sin(ang) * speed - 135,
+        w: 3 + Math.random() * 5,
+        h: 2 + Math.random() * 3.5,
+        rot: Math.random() * TAU,
+        vrot: (Math.random() - 0.5) * 6,
+        life: 0.9 + Math.random() * 0.7,
+        max: 1.6,
+        color: colors[randInt(colors.length)]
+      });
+    }
+  }
+
+  function updateFx(dt) {
+    for (let i = fx.length - 1; i >= 0; i--) {
+      const p = fx[i];
+      p.life -= dt;
+      p.vy += 360 * dt;
+      p.vx *= 0.985;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += p.vrot * dt;
+      if (p.life <= 0) fx.splice(i, 1);
+    }
+  }
+
+  /* =========================================================
+   * 输入与命中检测
+   * ======================================================= */
+  function toLocal(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: (clientX - rect.left) / rect.width * W,
+      y: (clientY - rect.top) / rect.height * H
+    };
+  }
+
+  function inRect(p, r) {
+    return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+  }
+
+  function pickBowlAt(p) {
+    if (p.y < 420 || p.y > 760) return null;
+    let best = null;
+    let bestD = Infinity;
+    for (let i = 0; i < bowls.length; i++) {
+      const d = Math.abs(bowls[i].x - p.x);
+      if (d < bestD) {
+        bestD = d;
+        best = bowls[i];
+      }
+    }
+    return bestD <= BOWL_R * 1.25 ? best : null;
+  }
+
+  let lastActionAt = 0;
+
+  function onPointerDown(p) {
+    const now = performance.now();
+    // 顶部音效开关
+    if (inRect(p, SOUND_BTN)) {
+      if (now - lastActionAt > 220) {
+        lastActionAt = now;
+        Sound.mode = (Sound.mode + 1) % 3;
+        if (Sound.mode === 2) { if (Sound.ctx) Sound.ctx.suspend(); }
+        else Sound.playLift();
+      }
+      return;
+    }
+    // 顶部 3碗 / 4碗 模式切换
+    if (inRect(p, MODE_BTN)) {
+      if (now - lastActionAt > 260) {
+        lastActionAt = now;
+        Sound.playPlace();
+        if (game.state !== 'idle') {
+          game.rank = 1;
+          game.round = 1;
+          game.score = 0;
+          game.streak = 0;
+          beginRound();
+        }
+      }
+      return;
+    }
+    if (game.state === 'idle') {
+      Sound.ensure();
+      beginRound();
+      return;
+    }
+    if (game.state === 'guess') {
+      const bowl = pickBowlAt(p);
+      if (bowl) resolveGuess(bowl);
+      return;
+    }
+    if (game.state === 'result' && game.resultAge > 0.5) {
+      advanceRound();
+    }
+  }
+
+  function handleInput(clientX, clientY) {
+    const p = toLocal(clientX, clientY);
+    if (p) onPointerDown(p);
+  }
+
+  function handleHover(clientX, clientY) {
+    const p = toLocal(clientX, clientY);
+    if (!p) { game.hoverBowl = null; return; }
+    if (game.state === 'guess') {
+      const h = pickBowlAt(p);
+      if (h && h !== game.hoverBowl) Sound.playHover();
+      game.hoverBowl = h;
+    } else {
+      game.hoverBowl = null;
+    }
+  }
+
+  if (typeof window.PointerEvent === 'function') {
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      handleInput(e.clientX, e.clientY);
+    }, { passive: true });
+    canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+        handleHover(e.clientX, e.clientY);
+      }
+    }, { passive: true });
+  } else {
+    canvas.addEventListener('mousedown', (e) => { if (e.button === 0) handleInput(e.clientX, e.clientY); });
+    canvas.addEventListener('mousemove', (e) => handleHover(e.clientX, e.clientY));
+    canvas.addEventListener('touchstart', (e) => {
+      const t = e.changedTouches && e.changedTouches[0];
+      if (t) { e.preventDefault(); handleInput(t.clientX, t.clientY); }
+    }, { passive: false });
+  }
+  window.addEventListener('keydown', (e) => { if (e.key === 'd' || e.key === 'D') game.debug = !game.debug; });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  /* =========================================================
+   * 主更新
+   * ======================================================= */
+  function update(dt) {
+    game.time += dt;
+    Sound.tickMusic(dt);
+    if (game.state === 'result' && !game.stamped && game.resultAge > 0.62) {
+      game.stamped = true; Sound.playStamp();
+    }
+    if (game.state === 'result') game.resultAge += dt;
+    if (game.shake > 0) game.shake = Math.max(0, game.shake - dt * 28);
+
+    updateTimers(dt);
+    updateTweens(dt);
+
+    if (game.state === 'shuffle') {
+      if (shuffle.move) {
+        updateMove(dt);
+      } else if (shuffle.gap > 0) {
+        shuffle.gap -= dt;
+        if (shuffle.gap <= 0) {
+          shuffle.gap = 0;
+          nextMove();
+        }
+      }
+    }
+
+    updateFx(dt);
+
+    for (let i = 0; i < bowls.length; i++) {
+      const b = bowls[i];
+      b.depth = (BASE_Y - b.y) + b.raise * RAISE_PX;
+    }
+  }
+
+  /* =========================================================
+   * 程序化宋代雅致材质与场景渲染（离屏缓存）
+   * ======================================================= */
+  function makeNoiseCanvas(size, alpha, warm) {
+    const n = document.createElement('canvas');
+    n.width = size;
+    n.height = size;
+    const c = n.getContext('2d');
+    const img = c.createImageData(size, size);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = 130 + Math.random() * 90;
+      img.data[i] = warm ? v + 10 : v;
+      img.data[i + 1] = v;
+      img.data[i + 2] = warm ? v - 14 : v;
+      img.data[i + 3] = alpha;
+    }
+    c.putImageData(img, 0, 0);
+    return n;
+  }
+
+  function drawInkMountains(c) {
+    // 远山层 1
+    c.save();
+    c.fillStyle = 'rgba(18, 28, 30, 0.55)';
+    c.beginPath();
+    c.moveTo(0, 420);
+    c.bezierCurveTo(110, 320, 210, 385, 310, 305);
+    c.bezierCurveTo(400, 240, 470, 345, W, 310);
+    c.lineTo(W, 560);
+    c.lineTo(0, 560);
+    c.closePath();
+    c.fill();
+
+    // 远山层 2（更淡，体现宋画留白与雾气）
+    c.fillStyle = 'rgba(28, 38, 38, 0.34)';
+    c.beginPath();
+    c.moveTo(0, 455);
+    c.bezierCurveTo(140, 375, 250, 420, 370, 355);
+    c.bezierCurveTo(445, 315, 500, 375, W, 360);
+    c.lineTo(W, 580);
+    c.lineTo(0, 580);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function drawStaticScene(c) {
+    // 1. 深墨青至暖砚黑背景
+    const bg = c.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#1C2626');
+    bg.addColorStop(0.38, '#14191B');
+    bg.addColorStop(1, '#0B0C0E');
+    c.fillStyle = bg;
+    c.fillRect(0, 0, W, H);
+
+    const moon = c.createRadialGradient(408, 250, 50, 408, 250, 150);
+    moon.addColorStop(0, 'rgba(240,226,190,0.16)'); moon.addColorStop(1, 'rgba(240,226,190,0)');
+    c.fillStyle = moon; c.fillRect(250, 100, 290, 300);
+    c.beginPath(); c.arc(408, 250, 60, 0, TAU);
+    c.fillStyle = 'rgba(232,220,188,0.3)'; c.fill();
+
+    // 2. 水墨远山剪影
+    drawInkMountains(c);
+
+    // 3. 顶部暖灯笼聚光
+    const lamp = c.createRadialGradient(W / 2, -60, 40, W / 2, 220, 540);
+    lamp.addColorStop(0, 'rgba(246, 216, 158, 0.24)');
+    lamp.addColorStop(0.42, 'rgba(218, 178, 114, 0.08)');
+    lamp.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    c.fillStyle = lamp;
+    c.fillRect(0, 0, W, 720);
+
+    // 4. 极淡宣纸纤维噪点
+    c.save();
+    c.globalAlpha = 0.06;
+    c.fillStyle = c.createPattern(makeNoiseCanvas(128, 18, true), 'repeat');
+    c.fillRect(0, 0, W, H);
+    c.restore();
+
+    // 5. 宋式极简窗棂暗纹
+    c.save();
+    c.strokeStyle = 'rgba(223, 194, 140, 0.08)';
+    c.lineWidth = 1;
+    c.strokeRect(22, 22, W - 44, H - 44);
+    c.restore();
+
+    // 6. 胡桃木长案（椭圆带透视）
+    const cx = W / 2;
+    const cy = BASE_Y + 72;
+    const RX = W * 0.72;
+    const RY = 228;
+
+    // 案沿厚度阴影
+    c.save();
+    c.beginPath();
+    c.ellipse(cx, cy + 16, RX, RY, 0, 0, TAU);
+    c.fillStyle = 'rgba(0, 0, 0, 0.55)';
+    c.fill();
+    c.restore();
+
+    // 胡桃木本体
+    c.save();
+    c.beginPath();
+    c.ellipse(cx, cy, RX, RY, 0, 0, TAU);
+    const wood = c.createLinearGradient(cx - 280, cy - 200, cx + 280, cy + 200);
+    wood.addColorStop(0, '#4E3728');
+    wood.addColorStop(0.35, '#3B281D');
+    wood.addColorStop(0.7, '#2A1C14');
+    wood.addColorStop(1, '#1A110C');
+    c.fillStyle = wood;
+    c.fill();
+
+    // 木纹年轮
+    c.save();
+    c.clip();
+    c.globalAlpha = 0.14;
+    for (let i = 0; i < 12; i++) {
+      c.beginPath();
+      c.ellipse(cx, cy, RX - i * 8, RY - i * 6, 0, 0, TAU);
+      c.strokeStyle = i % 2 ? 'rgba(240, 206, 160, 0.4)' : 'rgba(18, 10, 6, 0.6)';
+      c.lineWidth = 1;
+      c.stroke();
+    }
+    c.restore();
+
+    // 旧金外框嵌线
+    c.beginPath();
+    c.ellipse(cx, cy, RX - 10, RY - 10, 0, 0, TAU);
+    c.strokeStyle = 'rgba(223, 194, 140, 0.48)';
+    c.lineWidth = 2;
+    c.stroke();
+    c.restore();
+
+    // 7. 素绢 / 竹席质感茶席垫布
+    c.save();
+    const matRX = RX - 28;
+    const matRY = RY - 26;
+    c.beginPath();
+    c.ellipse(cx, cy, matRX, matRY, 0, 0, TAU);
+    const matG = c.createRadialGradient(cx, cy - 90, 30, cx, cy, 420);
+    matG.addColorStop(0, '#3C403A');
+    matG.addColorStop(0.55, '#2B2E29');
+    matG.addColorStop(1, '#1C1E1B');
+    c.fillStyle = matG;
+    c.fill();
+    c.clip();
+
+    // 细竹编织纹
+    c.strokeStyle = 'rgba(223, 194, 140, 0.045)';
+    c.lineWidth = 1;
+    for (let y = cy - matRY; y <= cy + matRY; y += 8) {
+      c.beginPath();
+      c.moveTo(cx - matRX, y);
+      c.lineTo(cx + matRX, y);
+      c.stroke();
+    }
+    if (!matPattern) matPattern = c.createPattern(makeNoiseCanvas(64, 18, true), 'repeat');
+    if (matPattern) {
+      c.globalAlpha = 0.22;
+      c.fillStyle = matPattern;
+      c.fillRect(0, cy - matRY, W, matRY * 2);
+      c.globalAlpha = 1;
+    }
+
+    // 茶席中心暖聚光
+    const spot = c.createRadialGradient(cx, cy - 55, 25, cx, cy, 360);
+    spot.addColorStop(0, 'rgba(248, 228, 192, 0.14)');
+    spot.addColorStop(1, 'rgba(0, 0, 0, 0.22)');
+    c.fillStyle = spot;
+    c.fillRect(0, cy - matRY, W, matRY * 2);
+    c.restore();
+
+    // 垫布金丝边
+    c.beginPath();
+    c.ellipse(cx, cy, matRX, matRY, 0, 0, TAU);
+    c.strokeStyle = 'rgba(223, 194, 140, 0.28)';
+    c.lineWidth = 1.2;
+    c.stroke();
+  }
+
+  function buildScene() {
+    if (!sceneCache) sceneCache = document.createElement('canvas');
+    sceneCache.width = canvas.width;
+    sceneCache.height = canvas.height;
+    const sc = sceneCache.getContext('2d');
+    sc.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+    drawStaticScene(sc);
+  }
+
+  /* =========================================================
+   * 动态实体绘制（阴影、朱砂珠、金缮黑釉瓷碗、粒子、UI）
+   * ======================================================= */
+  function drawShadows() {
+    for (let i = 0; i < bowls.length; i++) {
+      const b = bowls[i];
+      const k = clamp(b.depth / 240, 0, 1);
+      const rx = BOWL_R * (1 + k * 0.24);
+      const ry = rx * 0.22;
+      ctx.save();
+      ctx.globalAlpha = 0.42 * (1 - k * 0.56);
+      ctx.beginPath();
+      ctx.ellipse(b.x, BASE_Y + 12 + k * 14, rx, ry, 0, 0, TAU);
+      ctx.fillStyle = '#000';
+      ctx.fill();
+
+      // 贴地 AO
+      ctx.globalAlpha = 0.46 * (1 - k * 0.85);
+      ctx.beginPath();
+      ctx.ellipse(b.x, BASE_Y + 10, BOWL_R * 0.68, BOWL_R * 0.16, 0, 0, TAU);
+      ctx.fillStyle = '#000';
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawAgateBall(x, y, r) {
+    // 落地投影
+    ctx.save();
+    ctx.globalAlpha = 0.34;
+    ctx.beginPath();
+    ctx.ellipse(x, y + r * 0.96, r * 0.95, r * 0.28, 0, 0, TAU);
+    ctx.fillStyle = '#000';
+    ctx.fill();
+    ctx.restore();
+
+    // 柔和朱砂呼吸光晕
+    const pulse = 0.55 + 0.45 * Math.sin(game.time * 3.8);
+    const glow = ctx.createRadialGradient(x, y, r * 0.4, x, y, r * 2.2);
+    glow.addColorStop(0, 'rgba(220, 82, 62, ' + (0.28 * pulse) + ')');
+    glow.addColorStop(1, 'rgba(220, 82, 62, 0)');
+    ctx.beginPath();
+    ctx.arc(x, y, r * 2.2, 0, TAU);
+    ctx.fillStyle = glow;
+    ctx.fill();
+
+    // 朱砂红玛瑙本体
+    const g = ctx.createRadialGradient(x - r * 0.34, y - r * 0.38, r * 0.08, x, y, r);
+    g.addColorStop(0, '#FF9D8E');
+    g.addColorStop(0.28, '#D9483B');
+    g.addColorStop(0.68, '#A1231B');
+    g.addColorStop(1, '#4A0D0A');
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, TAU);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // 底部暖玉反光
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.78, Math.PI * 0.2, Math.PI * 0.8);
+    ctx.strokeStyle = 'rgba(255, 200, 175, 0.35)';
+    ctx.lineWidth = r * 0.14;
+    ctx.stroke();
+
+    // 镜面高光点
+    ctx.beginPath();
+    ctx.arc(x - r * 0.35, y - r * 0.38, r * 0.23, 0, TAU);
+    ctx.fillStyle = 'rgba(255, 248, 240, 0.9)';
+    ctx.fill();
+  }
+
+  function drawBalls() {
+    for (let i = 0; i < bowls.length; i++) {
+      const b = bowls[i];
+      if (b.ballVisible) drawAgateBall(b.x, BASE_Y - BALL_R + 4, BALL_R);
+    }
+  }
+
+  // 绘制曜石黑釉金缮瓷碗
+  function drawCeramicBowl(b, scale, hover) {
+    const R = BOWL_R;
+    const rx = R;
+    const ry = R * 0.96;
+    const lift = b.raise * RAISE_PX + (hover ? 7 : 0);
+
+    ctx.save();
+    ctx.translate(b.x, b.y - lift);
+    ctx.rotate(b.tilt);
+    ctx.scale(scale, scale);
+
+    // 1. 瓷碗主体（半椭圆倒扣）
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, Math.PI, TAU);
+    ctx.closePath();
+    const glaze = ctx.createLinearGradient(-rx, -ry, rx, 0);
+    glaze.addColorStop(0, '#444C4E');
+    glaze.addColorStop(0.28, '#232829');
+    glaze.addColorStop(0.68, '#131617');
+    glaze.addColorStop(1, '#090A0B');
+    ctx.fillStyle = glaze;
+    ctx.fill();
+
+    // 2. 釉面细节与金缮纹路
+    ctx.save();
+    ctx.clip();
+
+    // 柔和天青/暖灰釉面漫反射
+    const sheen = ctx.createRadialGradient(-rx * 0.36, -ry * 0.68, 4, -rx * 0.28, -ry * 0.52, rx * 0.72);
+    sheen.addColorStop(0, 'rgba(218, 232, 228, 0.24)');
+    sheen.addColorStop(0.5, 'rgba(180, 198, 194, 0.06)');
+    sheen.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(-rx, -ry, rx * 2, ry * 1.2);
+
+    // 镜面瓷釉高光条
+    ctx.beginPath();
+    ctx.ellipse(-rx * 0.36, -ry * 0.62, rx * 0.14, ry * 0.06, -0.42, 0, TAU);
+    ctx.fillStyle = 'rgba(255, 248, 232, 0.28)';
+    ctx.fill();
+
+    // 金缮（Kintsugi）修补金线
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.62)';
+    ctx.lineWidth = 1.2;
+    for (let i = 0; i < b.cracks.length; i++) {
+      const cr = b.cracks[i];
+      ctx.beginPath();
+      ctx.moveTo(cr.x1, cr.y1);
+      const midX = cr.x1 + Math.cos(cr.ang) * cr.len * 0.5 + cr.zig;
+      const midY = cr.y1 + Math.sin(cr.ang) * cr.len * 0.5;
+      const endX = cr.x1 + Math.cos(cr.ang) * cr.len;
+      const endY = cr.y1 + Math.sin(cr.ang) * cr.len;
+      ctx.lineTo(midX, midY);
+      ctx.lineTo(endX, endY);
+      ctx.stroke();
+    }
+
+    // 碗底腰线暗金环
+    const bandY = -ry * 0.34;
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.36)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-rx, bandY);
+    ctx.lineTo(rx, bandY);
+    ctx.stroke();
+    ctx.restore();
+
+    // 3. 底部圈足（倒扣后在顶部）
+    ctx.beginPath();
+    ctx.ellipse(0, -ry + 2, R * 0.26, R * 0.08, 0, 0, TAU);
+    ctx.fillStyle = '#171A1B';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.65)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // 4. 鎏金外轮廓与口沿
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, Math.PI, TAU);
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.85)';
+    ctx.lineWidth = 2.1;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, R * 0.15, 0, 0, TAU);
+    ctx.fillStyle = '#0F1112';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.68)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // 5. 悬停暖金光晕
+    if (hover) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, rx + 2, ry + 2, 0, Math.PI, TAU);
+      ctx.closePath();
+      ctx.strokeStyle = 'rgba(245, 218, 160, 0.9)';
+      ctx.lineWidth = 2.4;
+      ctx.shadowColor = 'rgba(223, 194, 140, 0.85)';
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawBowls() {
+    const sorted = bowls.slice().sort((a, b) => a.depth - b.depth);
+    for (let i = 0; i < sorted.length; i++) {
+      const b = sorted[i];
+      const hover = game.state === 'guess' && b === game.hoverBowl;
+      const scale = 1 + clamp(b.depth, 0, 240) / 240 * 0.09 + (hover ? 0.025 : 0);
+      drawCeramicBowl(b, scale, hover);
+    }
+  }
+
+  function drawResultRings() {
+    if (game.state !== 'result') return;
+    const pulse = 0.55 + 0.45 * Math.abs(Math.sin(game.time * 3.4));
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.beginPath();
+    ctx.ellipse(game.ballBowl.x, BASE_Y + 12, BOWL_R * 1.12, BOWL_R * 0.28, 0, 0, TAU);
+    ctx.strokeStyle = 'rgba(242, 215, 155, 0.95)';
+    ctx.lineWidth = 3;
+    ctx.shadowColor = 'rgba(242, 215, 155, 0.8)';
+    ctx.shadowBlur = 14;
+    ctx.stroke();
+    ctx.restore();
+
+    if (game.guessedBowl && game.guessedBowl !== game.ballBowl) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(game.guessedBowl.x, BASE_Y + 12, BOWL_R * 1.08, BOWL_R * 0.26, 0, 0, TAU);
+      ctx.strokeStyle = 'rgba(217, 82, 68, 0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawFx() {
+    for (let i = 0; i < fx.length; i++) {
+      const p = fx[i];
+      const a = clamp(p.life / p.max, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+      ctx.restore();
+    }
+  }
+
+  function drawTopBar() {
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    // 右上角：3碗/4碗 模式切换按钮
+    roundRect(ctx, MODE_BTN.x, MODE_BTN.y, MODE_BTN.w, MODE_BTN.h, 15);
+    ctx.fillStyle = 'rgba(20, 24, 24, 0.62)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.36)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.font = '12px ' + SANS;
+    ctx.fillStyle = '#E8D5B0';
+    ctx.fillText('重来', MODE_BTN.x + MODE_BTN.w / 2, MODE_BTN.y + MODE_BTN.h / 2 + 0.5);
+
+    // 右上角：音效开关
+    roundRect(ctx, SOUND_BTN.x, SOUND_BTN.y, SOUND_BTN.w, SOUND_BTN.h, 15);
+    ctx.fillStyle = 'rgba(20, 24, 24, 0.62)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(223, 194, 140, ' + (Sound.mode < 2 ? 0.45 : 0.2) + ')';
+    ctx.stroke();
+    ctx.fillStyle = Sound.mode < 2 ? '#E8D5B0' : 'rgba(232, 213, 176, 0.4)';
+    ctx.fillText(['乐', '效', '静'][Sound.mode], SOUND_BTN.x + SOUND_BTN.w / 2, SOUND_BTN.y + SOUND_BTN.h / 2 + 0.5);
+
+    // 信息栏：回合 / 连胜 / 分数
+    const top = 104;
+    const side = 28;
+    ctx.textAlign = 'left';
+    ctx.font = '600 20px ' + SERIF;
+    ctx.fillStyle = '#EED7A8';
+    ctx.fillText('第 ' + game.round + ' 回', side, top);
+
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.32)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(side, top + 20);
+    ctx.lineTo(side + 68, top + 20);
+    ctx.stroke();
+
+    ctx.font = '14px ' + SERIF;
+    ctx.fillStyle = '#EED7A8';
+    ctx.fillText(rankName(game.rank) + ' ' + game.rank + ' 段', side, top + 40);
+
+    if (game.streak > 1) {
+      ctx.font = '13px ' + SANS;
+      ctx.fillStyle = 'rgba(238, 215, 168, 0.78)';
+      ctx.fillText('连中 ' + game.streak, side, top + 62);
+    }
+
+    ctx.textAlign = 'right';
+    ctx.font = '700 36px ' + SERIF;
+    ctx.fillStyle = '#F6E6C2';
+    ctx.fillText(String(game.score), W - side, top + 2);
+    ctx.font = '12px ' + SANS;
+    ctx.fillStyle = 'rgba(243, 236, 224, 0.52)';
+    ctx.fillText('最高 ' + game.best, W - side, top + 32);
+    ctx.restore();
+  }
+
+  function drawHint() {
+    if (!game.hint) return;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '14px ' + SERIF;
+    ctx.fillStyle = 'rgba(243, 236, 224, 0.76)';
+    ctx.fillText(game.hint, W / 2, 906);
+
+    const w = ctx.measureText(game.hint).width;
+    ctx.strokeStyle = 'rgba(223, 194, 140, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(W / 2 - w / 2 - 54, 906);
+    ctx.lineTo(W / 2 - w / 2 - 16, 906);
+    ctx.moveTo(W / 2 + w / 2 + 16, 906);
+    ctx.lineTo(W / 2 + w / 2 + 54, 906);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSeal(x, y, size, text, angle) {
+    ctx.save();
+    ctx.translate(x, y); ctx.rotate(angle);
+    roundRect(ctx, -size / 2, -size / 2, size, size, size * 0.1);
+    ctx.fillStyle = '#A8322A'; ctx.fill();
+    ctx.strokeStyle = 'rgba(246,230,200,0.85)'; ctx.lineWidth = Math.max(1, size * 0.025);
+    ctx.strokeRect(-size * 0.4, -size * 0.4, size * 0.8, size * 0.8);
+    ctx.fillStyle = '#F8EBD4'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '700 ' + size * 0.55 + 'px ' + SERIF;
+    ctx.fillText(text, 0, size * 0.03);
+    ctx.restore();
+  }
+
+  function drawPetals() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(226,150,140,0.45)';
+    for (let i = 0; i < 9; i++) {
+      const t = game.time * (14 + i * 2) + i * 137;
+      const y = t % 560;
+      const x = (i * 71 + Math.sin(t / 45 + i) * 28 + y * 0.18) % W;
+      ctx.beginPath();
+      ctx.ellipse(x, y, 4.5, 2.6, t / 30, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 一炷香:显示洗碗还剩多少
+  function drawIncense() {
+    if (game.state !== 'shuffle' || !shuffle.total) return;
+    const m = shuffle.move;
+    const left = clamp((shuffle.queue.length + (m ? 1 - m.t / m.dur : 0)) / shuffle.total, 0, 1);
+    const x = 160, y = 850, tip = x + 220 * left;
+    ctx.save();
+    ctx.lineCap = 'round'; ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(176,137,92,0.85)';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(tip, y); ctx.stroke();
+    ctx.fillStyle = '#FF8A55'; ctx.shadowColor = '#FF6A30'; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.arc(tip, y, 3.2, 0, TAU); ctx.fill();
+    ctx.shadowBlur = 0; ctx.lineWidth = 1.2; ctx.strokeStyle = 'rgba(243,236,224,0.25)';
+    ctx.beginPath(); ctx.moveTo(tip, y - 4);
+    for (let i = 1; i <= 24; i++) ctx.lineTo(tip + Math.sin(i * 0.4 - game.time * 3) * i * 0.35, y - 4 - i * 2.2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawIdleOverlay() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(10,12,14,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '700 62px ' + SERIF; ctx.fillStyle = '#F4E2B8';
+    Array.from('三仙归洞').forEach((ch, i) => ctx.fillText(ch, W / 2, 190 + i * 70));
+    drawSeal(W / 2 + 64, 400, 38, '戏', 0.05);
+    ctx.font = '15px ' + SERIF; ctx.fillStyle = 'rgba(243,236,224,0.7)';
+    '宋韵茶席'.split('').forEach((ch, i) => ctx.fillText(ch, W / 2 - 68, 184 + i * 24));
+    ctx.font = '14px ' + SERIF; ctx.fillStyle = 'rgba(243,236,224,0.72)';
+    ['猜中 +100，每高一段多加 15', '连中每次再加 25，最多加 100', '猜错 −50 并降一段，最低为 0 分'].forEach((t, i) => ctx.fillText(t, W / 2, 594 + i * 26));
+    roundRect(ctx, START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, 27);
+    ctx.fillStyle = 'rgba(223,194,140,' + (0.18 + 0.06 * Math.sin(game.time * 2.6)) + ')'; ctx.fill();
+    ctx.strokeStyle = 'rgba(223,194,140,0.85)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.font = '600 19px ' + SERIF; ctx.fillStyle = '#F7E9C6';
+    ctx.fillText('开始戏法', W / 2, START_BTN.y + START_BTN.h / 2 + 1);
+    ctx.restore();
+  }
+
+  // 结果:朱印落纸
+  function drawBanner() {
+    if (game.state !== 'result' || game.resultAge < 0.5) return;
+    const k = clamp((game.resultAge - 0.5) / 0.14, 0, 1);
+    const win = game.result === 'win';
+    ctx.save();
+    ctx.globalAlpha = k;
+    drawSeal(W / 2, 214, 108 * (1.8 - 0.8 * k), win ? '中' : '空', -0.07);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '600 22px ' + SERIF; ctx.fillStyle = win ? '#F6E2B3' : '#E8A095';
+    ctx.fillText(win ? '妙哉，猜中 +' + game.gain : '失之毫厘' + (game.gain ? '，' + game.gain + ' 分' : '，已无分可扣'), W / 2, 308);
+    ctx.font = '15px ' + SERIF; ctx.fillStyle = 'rgba(243,236,224,0.8)';
+    ctx.fillText(game.rankNote, W / 2, 340);
+    ctx.restore();
+  }
+
+  function drawDebug() {
+    const b = DEBUG_BTN;
+    if (!game.debug) return;
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    roundRect(ctx, b.x, b.y, b.w, b.h, 8);
+    ctx.fillStyle = 'rgba(14, 16, 18, 0.52)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(223, 194, 140, ' + (game.debug ? 0.65 : 0.25) + ')';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(b.x + 14, b.y + b.h / 2, 3, 0, TAU);
+    ctx.fillStyle = game.debug ? '#8AE39A' : 'rgba(243, 236, 224, 0.45)';
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.font = '11px ' + SANS;
+    ctx.fillStyle = 'rgba(243, 236, 224, 0.8)';
+    ctx.fillText('调试', b.x + 25, b.y + b.h / 2 + 0.5);
+
+    if (!game.debug) { ctx.restore(); return; }
+
+    const base = level(game.rank).dur;
+    const panel = { x: 22, y: 158, w: 178, h: 82 };
+    roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 10);
+    ctx.fillStyle = 'rgba(12, 14, 16, 0.78)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(138, 227, 154, 0.35)';
+    ctx.stroke();
+
+    ctx.font = '11px ' + SANS;
+    ctx.fillStyle = 'rgba(243, 236, 224, 0.78)';
+    ctx.fillText('回合 ' + game.round + ' · ' + game.state, panel.x + 12, panel.y + 18);
+    ctx.fillStyle = '#8AE39A';
+    ctx.fillText('速度 x' + (0.62 / base).toFixed(2) + ' · 碗数 ' + N, panel.x + 12, panel.y + 38);
+    ctx.fillStyle = 'rgba(243, 236, 224, 0.6)';
+    ctx.fillText('槽位 ' + slotBowls.map(x => x.id).join(' - '), panel.x + 12, panel.y + 56);
+    ctx.fillStyle = fpsSmooth > 45 ? '#8AE39A' : '#E8C56E';
+    ctx.fillText('FPS ' + Math.round(fpsSmooth), panel.x + 12, panel.y + 73);
+
+    for (let i = 0; i < bowls.length; i++) {
+      const bw = bowls[i];
+      const by = bw.y - bw.raise * RAISE_PX;
+      ctx.beginPath();
+      ctx.arc(bw.x, by - BOWL_R * 0.5, 11, 0, TAU);
+      ctx.fillStyle = 'rgba(12, 14, 16, 0.85)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(138, 227, 154, 0.9)';
+      ctx.stroke();
+      ctx.fillStyle = '#8AE39A';
+      ctx.font = '700 12px ' + SANS;
+      ctx.textAlign = 'center';
+      ctx.fillText(String(bw.id), bw.x, by - BOWL_R * 0.5 + 0.5);
+    }
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.save();
+    if (game.shake > 0.1) {
+      ctx.translate(
+        (Math.random() - 0.5) * game.shake,
+        (Math.random() - 0.5) * game.shake * 0.6
+      );
+    }
+    ctx.clearRect(-20, -20, W + 40, H + 40);
+    if (!sceneCache) buildScene();
+    ctx.drawImage(sceneCache, 0, 0, W, H);
+
+    drawPetals();
+    drawShadows();
+    drawBalls();
+    drawFx();
+    drawBowls();
+    drawResultRings();
+
+    if (game.state === 'idle') drawIdleOverlay();
+    drawTopBar();
+    if (game.state !== 'idle') drawHint();
+    drawBanner();
+    drawIncense();
+    drawDebug();
+    ctx.restore();
+  }
+
+  /* =========================================================
+   * 主循环
+   * ======================================================= */
+  let last = 0;
+  let fpsSmooth = 60;
+
+  function loop(now) {
+    if (!last) last = now;
+    let dt = (now - last) / 1000;
+    last = now;
+    if (!isFinite(dt) || dt < 0) dt = 0;
+    if (dt > 0) fpsSmooth = fpsSmooth * 0.9 + (1 / dt) * 0.1;
+    dt = Math.min(dt, 0.1);
+
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
